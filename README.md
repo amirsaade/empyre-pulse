@@ -192,6 +192,9 @@ is never deleted.
 - Collected data files may be committed directly to `dev` and to `main`.
 - Do not delete or force-push either branch.
 
+Contributor workflow and the background collector's rate limits are in
+[CONTRIBUTING.md](./CONTRIBUTING.md).
+
 ## How it fits together
 
 ```
