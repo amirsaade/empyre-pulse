@@ -114,6 +114,9 @@ data/collected/cursor.json     grid resumption cursor, or null when idle
 data/collected/runs.jsonl      append-only run log
 ```
 
+File names, the hash, and which run-log keys the reader keeps are in
+[docs/collected-layout.md](./docs/collected-layout.md).
+
 `src/lib/store.ts` is the typed API:
 
 - `readEstimates` / `readEstimate` read stored cells.
