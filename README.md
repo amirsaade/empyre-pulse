@@ -141,7 +141,8 @@ including retries), `errors` (`status`, `message`,
 finish), `stopReason`, and `prsOpened`.
 
 `GET /api/store` returns the cells, the cursor, and a short summary of the run
-log. It is read-only.
+log. It is read-only. When `cursor.json` resumes a sweep, and when a finished
+sweep starts again at index 0, is described in [CONTRIBUTING.md](./CONTRIBUTING.md).
 
 ### Collector
 
