@@ -1,0 +1,13 @@
+{
+  "cellId": "66.0,-18.0",
+  "latitude": 66,
+  "longitude": -18,
+  "monthly": 4227,
+  "nightly": 264,
+  "nights": 16,
+  "currency": "EUR",
+  "roomTypeCategory": "ENTIRE_HOME",
+  "bedrooms": 2,
+  "source": "airbnb-host-estimate",
+  "fetchedAt": "2026-12-09T08:54:29.757Z"
+}
