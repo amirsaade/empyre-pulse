@@ -9,30 +9,44 @@ import os from "node:os";
 import path from "node:path";
 
 import type { Estimate } from "@/lib/airbnb-estimate";
+import { cellsForZoom, WORLD_DETAIL_ZOOM } from "@/lib/collected-view";
 import {
   DAILY_REQUEST_CAP,
   DEFAULT_BUDGET,
+  DEFAULT_GRID_STEP,
   MAX_BUDGET,
   MIN_REQUEST_GAP_MS,
   STOP_REASONS,
   assertBudget,
   backoffMs,
+  coarseSupplyParentIds,
   parisCalendarDay,
   requestGapMs,
   runCollector,
   spikeReason,
   type FetchOutcome,
 } from "@/lib/collector";
-import { buildLandGrid, formatCellId, snapToGrid, type EuropeCell } from "@/lib/europe-grid";
+import {
+  buildLandGrid,
+  buildQuarterCells,
+  formatCellId,
+  isCoarseCenter,
+  quarterCellFor,
+  snapToGrid,
+  type EuropeCell,
+} from "@/lib/europe-grid";
 import { buildOrderedGrid } from "@/lib/inside-airbnb-grid";
 import {
   appendRun,
   emptyCellsBySource,
   readCursor,
+  readCursorForSweep,
+  readEstimate,
   readRuns,
   resetCollectedRoot,
   setCollectedRoot,
   upsertEstimate,
+  writeCursor,
 } from "@/lib/store";
 
 function storeFingerprint(): string {
@@ -110,6 +124,7 @@ try {
 check(budgetThrew, "budget above 200 is rejected");
 check(assertBudget(MAX_BUDGET) === 200, "budget of 200 is allowed");
 check(DEFAULT_BUDGET === 150, "default per-run budget is 150");
+check(DEFAULT_GRID_STEP === 0.25, "npm run collect defaults to the 0.25° sweep");
 check(DAILY_REQUEST_CAP === 200, "Paris-day cap is 200");
 check(parisCalendarDay(new Date("2026-11-03T12:00:00.000Z")) === "2026-11-03", "noon UTC is 3 Nov in Paris");
 check(parisCalendarDay(new Date("2026-11-03T23:30:00.000Z")) === "2026-11-04", "23:30 UTC is already 4 Nov in Paris");
@@ -135,6 +150,79 @@ check(firstRemote > 0 && ordered.cells[0].priority === 0, "Inside Airbnb cells c
 console.log(
   `grid land ${land.cells.length} candidates ${land.candidates} inside-airbnb ${insideCount} covered-empty ${ordered.coverage.coveredEmpty.size} populated ${ordered.cells.filter((entry) => entry.priority <= 2).length}`,
 );
+
+const quarters = buildQuarterCells(land.cells);
+check(quarters.length === land.cells.length * 4, `quarter cells ${quarters.length} = ${land.cells.length} x 4`);
+check(quarters.length === 16992, `quarter sweep is 16992 cells (${quarters.length})`);
+check(new Set(quarters.map((entry) => entry.cellId)).size === quarters.length, "quarter cell ids are unique");
+check(
+  quarters.every((entry) => entry.parentCellId && !isCoarseCenter(entry.latitude, entry.longitude)),
+  "quarter centers are not 0.5° centers",
+);
+const sampleQuarter = quarters.find((entry) => entry.parentCellId === parisId);
+check(sampleQuarter !== undefined, "Paris 0.5° cell splits into quarters");
+if (sampleQuarter) {
+  const roundTrip = quarterCellFor(sampleQuarter.latitude, sampleQuarter.longitude);
+  check(
+    roundTrip.cellId === sampleQuarter.cellId && roundTrip.parentCellId === parisId,
+    `quarter center round-trips (${sampleQuarter.cellId} → ${roundTrip.parentCellId})`,
+  );
+}
+const supplyParents = coarseSupplyParentIds("ENTIRE_HOME", 2, "EUR");
+const quarterOrdered = buildOrderedGrid(quarters, "EUR", "ENTIRE_HOME", {
+  resolveCellId: (latitude, longitude) => quarterCellFor(latitude, longitude).cellId,
+  supplyParentIds: supplyParents,
+});
+check(quarterOrdered.cells.length === quarters.length, "quarter ordering keeps every cell");
+{
+  let lastPriority = -1;
+  let orderedPriorities = true;
+  let coverageFirst = true;
+  let sawSupply = false;
+  let sawRest = false;
+  for (const entry of quarterOrdered.cells) {
+    if (entry.priority < lastPriority) orderedPriorities = false;
+    lastPriority = entry.priority;
+    if (entry.priority <= 1 && (sawSupply || sawRest)) coverageFirst = false;
+    if (entry.priority === 2) {
+      sawSupply = true;
+      if (!entry.parentCellId || !supplyParents.has(entry.parentCellId)) orderedPriorities = false;
+    }
+    if (entry.priority >= 3) sawRest = true;
+  }
+  check(orderedPriorities && coverageFirst, "Inside Airbnb coverage, then supply parents, then the rest");
+  check(sawSupply, `stored 0.5° results promote ${supplyParents.size} parent cells`);
+  check(sawRest, "parents with no stored result follow the supply parents");
+  check(
+    quarterOrdered.cells[0]?.priority === 0 || quarterOrdered.cells[0]?.priority === 1,
+    "Inside Airbnb coverage still leads the quarter sweep",
+  );
+}
+{
+  const parent = { cellId: "49.0,2.5", latitude: 49, longitude: 2.5, cellHeight: 0.5 };
+  const quarter = {
+    cellId: "49.125,2.625",
+    latitude: 49.125,
+    longitude: 2.625,
+    cellHeight: 0.25,
+  };
+  const other = { cellId: "60.0,10.0", latitude: 60, longitude: 10, cellHeight: 0.5 };
+  const zoomedOut = cellsForZoom([parent, quarter, other], WORLD_DETAIL_ZOOM - 0.1);
+  check(
+    zoomedOut.length === 2 && zoomedOut.every((entry) => entry.cellHeight === 0.5),
+    "below zoom 6 the map draws 0.5° cells",
+  );
+  const zoomedIn = cellsForZoom([parent, quarter, other], WORLD_DETAIL_ZOOM);
+  check(
+    zoomedIn.length === 3 && zoomedIn[0].cellId === "49.0,2.5" && zoomedIn[2].cellId === quarter.cellId,
+    "at zoom 6 a collected quarter is drawn after its 0.5° parent",
+  );
+  const raised = cellsForZoom([parent, quarter, other], WORLD_DETAIL_ZOOM, { extruded: true });
+  check(
+    raised.length === 2 && raised.every((entry) => entry.cellId !== parent.cellId),
+    "3D omits a parent that already has a collected quarter",
+  );
+}
 
 type Harness = {
   sleeps: number[];
@@ -421,6 +509,103 @@ function seedAttempts(dir: string, date: string, airbnbAttempts: number): void {
   check(state.calls.length === 0, "a full day still does not call Airbnb");
   check(result.cellsBySource["inside-airbnb"] === 1, "Inside Airbnb cells are still stored when the day is full");
   check(result.stopReason === STOP_REASONS.dailyCap, "the run stops when the next cell would call Airbnb");
+}
+
+{
+  const dir = tempDir();
+  const finishedId = "europe-v1-0.5-ENTIRE_HOME-2-EUR-paris-ile-de-france@2026-06-16";
+  const quarterSweep = "europe-v1-0.25-ENTIRE_HOME-2-EUR-paris-ile-de-france@2026-06-16";
+  setCollectedRoot(dir);
+  writeCursor({
+    sweepId: finishedId,
+    nextIndex: 4248,
+    lastCellId: "66.0,-24.0",
+    total: 4248,
+    roomTypeCategory: "ENTIRE_HOME",
+    bedrooms: 2,
+    currency: "EUR",
+    source: "airbnb-host-estimate",
+    stopReason: "complete",
+  });
+  upsertEstimate({
+    cellId: "49.0,2.5",
+    latitude: 49,
+    longitude: 2.5,
+    monthly: 1800,
+    nightly: 120,
+    nights: 15,
+    currency: "EUR",
+    roomTypeCategory: "ENTIRE_HOME",
+    bedrooms: 2,
+    source: "airbnb-host-estimate",
+    fetchedAt: "2026-11-03T00:00:00.000Z",
+  });
+  const preserved = readEstimate({
+    cellId: "49.0,2.5",
+    roomTypeCategory: "ENTIRE_HOME",
+    bedrooms: 2,
+    currency: "EUR",
+    source: "airbnb-host-estimate",
+  });
+  const quarterCells = [
+    cell("48.875,2.375"),
+    cell("48.875,2.625"),
+  ].map((entry) => ({ ...entry, parentCellId: "49.0,2.5" }));
+  const coverage = {
+    derivable: new Map<string, { monthly: number; nightly: number; nights: number; samples: number }>(),
+    coveredEmpty: new Set<string>(),
+    stamp: "paris-ile-de-france@2026-06-16",
+  };
+  const first = await harness(dir, [{ kind: "estimate", estimate: estimate(1400) }], {
+    budget: 1,
+    cells: quarterCells,
+    coverage,
+  });
+  check(readCursor()?.sweepId === quarterSweep, `default collect writes ${quarterSweep}`);
+  check(first.harness.calls.length === 1, "the quarter sweep fetches its own cell");
+  const archived = readCursorForSweep(finishedId);
+  check(
+    archived?.nextIndex === 4248 && archived.stopReason === "complete" && archived.total === 4248,
+    "the finished 0.5° cursor stays at 4248/4248 complete",
+  );
+  const stillThere = readEstimate({
+    cellId: "49.0,2.5",
+    roomTypeCategory: "ENTIRE_HOME",
+    bedrooms: 2,
+    currency: "EUR",
+    source: "airbnb-host-estimate",
+  });
+  check(
+    stillThere?.monthly === preserved?.monthly && stillThere?.fetchedAt === preserved?.fetchedAt,
+    "a 0.25° run leaves the 0.5° cell file unchanged",
+  );
+  const second = await harness(dir, [{ kind: "estimate", estimate: estimate(1500) }], {
+    budget: 1,
+    cells: quarterCells,
+    coverage,
+  });
+  check(second.harness.calls.length === 1 && second.harness.calls[0] !== first.harness.calls[0], "the quarter sweep resumes at the next quarter");
+  check(
+    readCursorForSweep(finishedId)?.sweepId === finishedId &&
+      readCursorForSweep(finishedId)?.nextIndex === 4248,
+    "resuming 0.25° does not move the 0.5° cursor",
+  );
+  const coarse = await harness(dir, [{ kind: "estimate", estimate: estimate() }], {
+    budget: 1,
+    step: 0.5,
+    cells: [cell("51.0,10.0")],
+    coverage: { ...coverage, stamp: "coarse-check" },
+  });
+  check(
+    coarse.result.step === 0.5 && readCursor()?.sweepId === "europe-v1-0.5-ENTIRE_HOME-2-EUR-coarse-check",
+    "--step 0.5 selects a separate coarse sweep id",
+  );
+  check(
+    readCursorForSweep(finishedId)?.nextIndex === 4248 &&
+      readCursorForSweep(finishedId)?.stopReason === "complete",
+    "selecting another sweep leaves the finished 0.5° cursor complete",
+  );
+  check(readCursorForSweep(quarterSweep)?.sweepId === quarterSweep, "the 0.25° cursor remains archived");
 }
 
 resetCollectedRoot();

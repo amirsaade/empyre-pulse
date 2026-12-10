@@ -15,7 +15,7 @@ import {
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import type { RoomTypeCategory } from "@/lib/airbnb-estimate";
-import type { CollectedResponse, MapEstimate } from "@/lib/collected-view";
+import { WORLD_DETAIL_ZOOM, type CollectedResponse, type MapEstimate } from "@/lib/collected-view";
 import { formatCompactMoney, formatCount, formatMoney } from "@/lib/format";
 
 type Props = {
@@ -31,6 +31,11 @@ type Props = {
   onFocusCell: (cell: MapEstimate) => void;
   domain: [number, number];
 };
+
+function formatCellPoint(cell: MapEstimate): string {
+  const digits = cell.cellHeight < 0.4 ? 3 : 1;
+  return `${cell.latitude.toFixed(digits)}, ${cell.longitude.toFixed(digits)}`;
+}
 
 function stopLabel(reason: string | null): string {
   switch (reason) {
@@ -155,7 +160,7 @@ export function WorldPanel({
                     className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-accent"
                   >
                     <span className="truncate text-xs">
-                      {cell.latitude.toFixed(1)}, {cell.longitude.toFixed(1)}
+                      {formatCellPoint(cell)}
                     </span>
                     <span className="shrink-0 font-mono text-xs tabular-nums">
                       {formatMoney(cell.monthly, currency)}
@@ -180,7 +185,9 @@ export function WorldPanel({
         <div className="text-xs font-medium">{stopLabel(data?.progress?.stopReason ?? null)}</div>
         <p className="text-[11px] leading-relaxed text-muted-foreground">
           The collector is one Airbnb request at a time, about 25 seconds apart and never under
-          five, and it stops on a 429 or 403.
+          five, and it stops on a 429 or 403. Below zoom {WORLD_DETAIL_ZOOM} the map draws the
+          0.5° squares. At zoom {WORLD_DETAIL_ZOOM} and closer, a collected 0.25° square covers
+          its quarter of the parent, and the 0.5° square stays where that quarter is still empty.
         </p>
         {data?.progress ? (
           <p className="font-mono text-[11px] text-muted-foreground">

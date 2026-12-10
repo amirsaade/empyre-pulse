@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 
-import { readCursor, readEstimates, readRuns, summarizeRuns } from "@/lib/store";
+import { readCursor, readEstimates, readRuns, readSweepCursors, summarizeRuns } from "@/lib/store";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -17,6 +17,7 @@ export function GET() {
         cells,
         cellCount: cells.length,
         cursor: readCursor(),
+        sweeps: readSweepCursors(),
         runLog: summarizeRuns(readRuns()),
       },
       { headers: { "cache-control": "no-store" } },

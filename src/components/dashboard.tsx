@@ -20,7 +20,7 @@ import { WorldPanel } from "@/components/world-panel";
 import { useAreaScan } from "@/hooks/use-area-scan";
 import type { Comparable, RoomTypeCategory } from "@/lib/airbnb-estimate";
 import { HEATMAP_COLOR_RANGE, colorDomain, magma, normalize } from "@/lib/color";
-import type { CollectedResponse, MapEstimate } from "@/lib/collected-view";
+import { cellsForZoom, type CollectedResponse, type MapEstimate } from "@/lib/collected-view";
 import { formatCompactMoney, formatCount, formatMoney } from "@/lib/format";
 import {
   summarizeMarket,
@@ -75,6 +75,7 @@ export function Dashboard({ markets }: { markets: Market[] }) {
   const [panelOpen, setPanelOpen] = useState(true);
   const mapHandle = useRef<MapCanvasHandle | null>(null);
   const viewBounds = useRef<Bounds | null>(null);
+  const [mapZoom, setMapZoom] = useState(10);
 
   // --- Live Airbnb scan ------------------------------------------------------
   const { state: scan, start, cancel, reset } = useAreaScan();
@@ -254,6 +255,7 @@ export function Dashboard({ markets }: { markets: Market[] }) {
         const cell = info.object;
         const source =
           cell.source === "inside-airbnb" ? "Inside Airbnb model" : "Airbnb host estimate";
+        const digits = cell.cellHeight < 0.4 ? 3 : 1;
         setHover({
           x: info.x,
           y: info.y,
@@ -267,16 +269,16 @@ export function Dashboard({ markets }: { markets: Market[] }) {
               value: cell.bedrooms < 0 ? "Not split" : String(cell.bedrooms),
             },
           ],
-          footer: `${cell.latitude.toFixed(1)}, ${cell.longitude.toFixed(1)}`,
+          footer: `${cell.latitude.toFixed(digits)}, ${cell.longitude.toFixed(digits)} · ${cell.cellHeight}°`,
         });
       };
-      // Same square at every zoom. Each cell carries its own size — 0.5° for
-      // the Europe collector, and whatever resolution another source stored —
-      // so the grid tiles on real bounds instead of a fixed pixel dot.
-      return [
+      const visible = cellsForZoom(cells, mapZoom, { extruded });
+      const coarse = visible.filter((cell) => cell.cellHeight >= 0.4);
+      const detail = visible.filter((cell) => cell.cellHeight < 0.4);
+      const worldLayer = (id: string, data: MapEstimate[], paintOnTop: boolean) =>
         new PolygonLayer<MapEstimate>({
-          id: "world-cells",
-          data: cells,
+          id,
+          data,
           pickable: true,
           extruded,
           filled: true,
@@ -289,12 +291,18 @@ export function Dashboard({ markets }: { markets: Market[] }) {
           getElevation: (cell) => normalize(cell.monthly, low, high) * 900,
           elevationScale: 1,
           material: { ambient: 0.6, diffuse: 0.6, shininess: 32 },
+          parameters: paintOnTop ? { depthCompare: "always", depthWriteEnabled: false } : undefined,
           updateTriggers: {
             getFillColor: [low, high, extruded],
             getElevation: [low, high],
           },
           onHover,
-        }),
+        });
+      // Below zoom 6 the 0.5° squares. At zoom 6 and closer, collected 0.25°
+      // squares are drawn on top of the parent quadrant they cover.
+      return [
+        ...(coarse.length > 0 ? [worldLayer("world-cells", coarse, false)] : []),
+        ...(detail.length > 0 ? [worldLayer("world-quarters", detail, !extruded)] : []),
       ];
     }
 
@@ -458,6 +466,7 @@ export function Dashboard({ markets }: { markets: Market[] }) {
     ];
   }, [
     mode,
+    mapZoom,
     worldData,
     worldDomain,
     scan.cells,
@@ -609,6 +618,7 @@ export function Dashboard({ markets }: { markets: Market[] }) {
         onBoundsChange={(bounds) => {
           viewBounds.current = bounds;
         }}
+        onZoomChange={setMapZoom}
         onReady={(handle) => {
           mapHandle.current = handle;
         }}

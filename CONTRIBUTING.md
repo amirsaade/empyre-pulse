@@ -36,11 +36,14 @@ change.
 
 ## Background collector
 
-`npm run collect` walks a 0.5° land grid of Europe (latitude 34–72, longitude
--25–40). Oceans are skipped using the bundled Natural Earth mask. The current
-land-cell count is in the README.
+`npm run collect` resumes the 0.25° quarter sweep. Each finished 0.5° land
+cell (latitude 34–72, longitude -25–40) is split into four 0.25° cells.
+Oceans are skipped using the bundled Natural Earth mask, then every remaining
+land square contributes four quarters. The cell counts are in the README.
+`--step 0.5` selects the coarse sweep instead. Pass `--step 0.25` to name the
+default. The sweeps do not share a cursor.
 
-Cells are ordered populated-first:
+Quarter cells are ordered populated-first:
 
 1. A cell with a local Inside Airbnb sample of at least 3 listings of the
    requested room type is stored as `inside-airbnb` and does not call Airbnb.
@@ -48,8 +51,12 @@ Cells are ordered populated-first:
 2. A cell inside a local market's bounds with no usable sample is skipped.
    The collector does not download new Inside Airbnb dumps. It only reads
    `data/snapshots/` and `.cache/markets`.
-3. Other land within 80 km of a European market city.
-4. The remaining land.
+3. Quarters whose 0.5° parent already stored a non-empty result for this query.
+4. Other land within 80 km of a European market city.
+5. The remaining land.
+
+The coarse sweep keeps the same Inside Airbnb rules, then the 80 km band, then
+the remaining land.
 
 The live scan is a different path. It is capped at 400 cells, runs 8 requests
 at a time, and does not write `data/collected/` or move the resume cursor.
@@ -77,7 +84,7 @@ same Paris day only receives the attempts the day has left, and stops with
 `http-403`, `error-spike-consecutive`, or `error-spike-rate`.
 
 ```bash
-npm run collect -- --budget 150 --delay-ms 25000 --jitter-ms 5000 --fresh-days 30 --room ENTIRE_HOME --bedrooms 2 --currency EUR
+npm run collect -- --step 0.25 --budget 150 --delay-ms 25000 --jitter-ms 5000 --fresh-days 30 --room ENTIRE_HOME --bedrooms 2 --currency EUR
 ```
 
 `--room` accepts `ENTIRE_HOME` or `PRIVATE_ROOM`. Bedrooms are an integer from
@@ -91,10 +98,12 @@ sweep is in progress. While a run is active, `stopReason` is null. When the
 run ends, the file keeps `sweepId`, `nextIndex`, `lastCellId`, `total`, the
 room type, bedrooms, currency, `source`, and `stopReason`.
 
-The sweep id looks like
-`europe-v1-0.5-ENTIRE_HOME-2-EUR-<local coverage stamp>`. The stamp is the
-set of local Inside Airbnb files that shaped cell order. The next run resumes
-at `nextIndex` only when all of these hold:
+`cursor.json` is the sweep `npm run collect` is writing. `cursors.json` keeps
+every sweep id, including the finished
+`europe-v1-0.5-ENTIRE_HOME-2-EUR-<local coverage stamp>` cursor. The 0.25° id
+is `europe-v1-0.25-ENTIRE_HOME-2-EUR-<stamp>`. The stamp is the set of local
+Inside Airbnb files that shaped cell order. The next run resumes at
+`nextIndex` only when all of these hold:
 
 - the sweep id, room type, bedrooms, and currency match
 - `nextIndex` is still inside the grid

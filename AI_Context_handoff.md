@@ -97,7 +97,8 @@ data/snapshots/*.json         Pre-baked Inside Airbnb markets (offline fallback)
                               paris-ile-de-france, san-francisco-california.
 data/collected/cells/*.json   One gross estimate per cell and query. Empty until
                               a collector writes. See §6a.
-data/collected/cursor.json    Grid resumption cursor. JSON `null` when idle.
+data/collected/cursor.json    Active sweep cursor. JSON `null` when idle.
+data/collected/cursors.json   Other sweep cursors, keyed by sweep id.
 data/collected/runs.jsonl     Append-only collector run log (one JSON object
                               per line). Empty until the first run.
 src/data/europe-land.json     Bundled Natural Earth 1:110m Europe land mask.
@@ -130,7 +131,8 @@ src/app/api/markets/[slug]/route.ts GET. Loads one market dataset (cache/net/sna
 
 src/lib/airbnb-estimate.ts    Client for Airbnb GetHostEstimateData. THE core integration. (§5)
 src/lib/store.ts              Collected cells, freshness, cursor, run log. (§6a)
-src/lib/europe-grid.ts        0.5° European land grid. Oceans omitted. (§6b)
+src/lib/europe-grid.ts        0.5° European land grid and its 0.25° quarters. (§6b)
+src/lib/grid-coords.ts        Cell ids, parent lookup, and square size. No land mask.
 src/lib/inside-airbnb-grid.ts Local Inside Airbnb gross figures for grid cells.
 src/lib/collector.ts          Throttled collector. One Airbnb request at a time.
 scripts/collect.mts           `npm run collect`.
@@ -278,7 +280,8 @@ module and no database server.
 
 ```
 data/collected/cells/<slug>__<source>__<room>__<bedrooms>__<currency>__<hash>.json
-data/collected/cursor.json     null, or one GridCursor
+data/collected/cursor.json     active sweep, or null
+data/collected/cursors.json    sweep id → GridCursor, including a finished sweep
 data/collected/runs.jsonl      append-only RunLogEntry lines
 ```
 
@@ -309,14 +312,18 @@ Map Inside Airbnb room labels before writing: `Entire home/apt` →
 `maxAgeMs` is 30 days (`DEFAULT_FRESHNESS_MS`). A `fetchedAt` in the future is
 not fresh. A collector uses `fresh === true` to skip a cell.
 
-**Cursor.** One active sweep in `cursor.json`. `writeCursor({ sweepId,
-nextIndex, lastCellId, total, roomTypeCategory, bedrooms, currency, source,
-stopReason })` sets `updatedAt`. `stopReason` is null while a run is in
-progress. `readCursor()` returns the cursor or `null`. `clearCursor()` writes
-`null`. `nextIndex === total` means the grid was finished; `nextIndex` cannot
-exceed `total`. The cursor `source` for the Europe sweep is
-`airbnb-host-estimate` (the remote query). Inside Airbnb cells are still stored
-under their own source.
+**Cursor.** `cursor.json` is the sweep `npm run collect` is writing.
+`writeCursor({ sweepId, nextIndex, lastCellId, total, roomTypeCategory,
+bedrooms, currency, source, stopReason })` sets `updatedAt` and copies the
+cursor into `cursors.json` under that sweep id. If `cursor.json` was a
+different sweep, that cursor is copied into the map first, so the finished
+0.5° sweep is not replaced by the 0.25° sweep. `stopReason` is null while a
+run is in progress. `readCursor()` returns the active cursor or `null`.
+`readCursorForSweep(sweepId)` returns the active cursor when it matches, otherwise
+the archived one. `clearCursor()` writes `null` and does not delete the map.
+`nextIndex === total` means the grid was finished; `nextIndex` cannot exceed
+`total`. The cursor `source` for the Europe sweep is `airbnb-host-estimate`
+(the remote query). Inside Airbnb cells are still stored under their own source.
 
 **Run log.** `appendRun` adds one line and does not rewrite older lines.
 `readRuns` returns them oldest first. Each entry:
@@ -338,11 +345,14 @@ Airbnb attempts, last run time, last stop reason, stopped runs, error counts
 by status, and the PR list.
 
 **Read API.** `GET /api/store` (nodejs, `force-dynamic`, `cache-control:
-no-store`) returns `{ cells, cellCount, cursor, runLog }` where `runLog` is the
-summary. It does not write. `GET /api/collected?currency=EUR&roomType=ENTIRE_HOME`
+no-store`) returns `{ cells, cellCount, cursor, sweeps, runLog }` where `runLog`
+is the summary and `sweeps` is the active cursor plus every archived sweep.
+It does not write. `GET /api/collected?currency=EUR&roomType=ENTIRE_HOME`
 is the same store shaped for the World tab: one currency, gross monthly figures,
-and each cell tagged with its own size (the Europe collector uses `GRID_STEP`,
-0.5°) so the map can draw the square. The tab draws that square at every zoom.
+and each cell tagged with its own size (0.5° for a coarse center, 0.25° for
+a quarter) so the map can draw the square. Below zoom 6 the tab draws the
+0.5° cells. At zoom 6 and closer it draws collected 0.25° cells on top of the
+parent quadrant, and leaves the 0.5° parent where that quarter is not stored yet.
 It does not write and does not call Airbnb. Verify the raw store with:
 
 ```bash
@@ -359,21 +369,34 @@ An empty store is `{ "cells": [], "cellCount": 0, "cursor": null, "runLog": { ..
 fills the store. It does not change the interactive scan, which stays at 8
 concurrent requests and a 400-cell cap.
 
-**Grid.** 0.5° cells from 34°N–72°N and 25°W–40°E. A cell is kept when its
-center or a point 0.2° from the center is inside the bundled land mask
-(`src/data/europe-land.json`, Natural Earth 1:110m public-domain countries,
-plus boxes for microstates and islands the 110m coastline drops). That is
-**4248 land cells** out of 9675 candidates. Oceans are not visited. Order:
+**Grid.** `npm run collect` defaults to `--step 0.25`. The 0.5° mask is unchanged:
+cells from 34°N–72°N and 25°W–40°E, kept when the center or a point 0.2° from
+the center is inside the bundled land mask (`src/data/europe-land.json`,
+Natural Earth 1:110m public-domain countries, plus boxes for microstates and
+islands the 110m coastline drops). That is **4248 land cells** out of 9675
+candidates. Each of those squares is then split into four 0.25° quarters
+(**16992**). The parent center is the shared corner. Quarter ids use three
+decimals (`48.875,2.375`). Coarse ids stay one decimal. A 0.25° run does not
+rewrite a 0.5° cell file.
 
-1. Cells with at least 3 local Inside Airbnb listings of the requested room type.
-2. Other cells inside that dataset's bounding box (covered, nothing to store, no Airbnb call).
-3. Land within 80 km of a European market city (`src/data/europe-market-cities.json`, the European rows of `src/data/markets.json`).
-4. Remaining land, west to east is not the sort; distance to the nearest market city is.
+Quarter order:
 
-The sweep id is `europe-v1-0.5-<room>-<bedrooms>-<currency>-<snapshot stamp>`.
-A matching cursor with `nextIndex < total` resumes there, including after
-`http-429` / `http-403` (the blocked cell is retried). A finished sweep starts
-again at 0 and skips fresh cells.
+1. Cells with at least 3 local Inside Airbnb listings of the requested room type, binned into the quarter that contains the listing.
+2. Other quarters inside that dataset's bounding box (covered, nothing to store, no Airbnb call).
+3. Quarters whose 0.5° parent already has a stored non-empty result for this room, bedroom count, and currency.
+4. Other land within 80 km of a European market city (`src/data/europe-market-cities.json`).
+5. Remaining quarters. Distance to the nearest market city breaks ties, and the four quarters of one parent stay together.
+
+`--step 0.5` walks the 4248 land cells in the original order (Inside Airbnb,
+covered empty, 80 km, then the rest) and does not apply the supply-parent band.
+
+The coarse sweep id is `europe-v1-0.5-<room>-<bedrooms>-<currency>-<snapshot stamp>`.
+The quarter sweep id is `europe-v1-0.25-<room>-<bedrooms>-<currency>-<snapshot stamp>`.
+A matching cursor with `nextIndex < total` and `stopReason` other than
+`complete` resumes there, including after `http-429` / `http-403` (the blocked
+cell is retried). The lookup is `readCursorForSweep`, so the active file can
+be the other sweep. A finished sweep starts again at 0 and skips fresh cells.
+The default command resumes the 0.25° id.
 
 **Inside Airbnb first.** For a European market whose currency matches the run,
 load `data/snapshots/<slug>.json` if present, otherwise
@@ -545,7 +568,7 @@ Other scripts: `npm run build:catalog` (refresh `src/data/markets.json`),
 - Commit per logical change with a clear message; stage only related files
   (don't sweep in `.cache/`, `node_modules/`, scratch files).
 - `.gitignore` already excludes `.cache/`, `node_modules/`, `.next/`, and
-  `next-env.d.ts`. Do commit `data/collected/` (cells, `cursor.json`,
+  `next-env.d.ts`. Do commit `data/collected/` (cells, `cursor.json`, `cursors.json`,
   `runs.jsonl`).
 - Binary assets (the logo PNGs) must go through a real `git push` — API/file
   tools that take string content will corrupt them.

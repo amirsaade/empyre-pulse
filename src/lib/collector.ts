@@ -13,7 +13,14 @@ import {
   type Estimate,
   type EstimateQuery,
 } from "./airbnb-estimate";
-import { buildLandGrid, GRID_STEP, type EuropeCell } from "./europe-grid";
+import {
+  buildLandGrid,
+  buildQuarterCells,
+  isCoarseCenter,
+  quarterCellFor,
+  type EuropeCell,
+} from "./europe-grid";
+import type { GridStep } from "./grid-coords";
 import {
   buildOrderedGrid,
   localDecision,
@@ -25,7 +32,8 @@ import {
   DEFAULT_FRESHNESS_MS,
   emptyCellsBySource,
   lookupFreshness,
-  readCursor,
+  readCursorForSweep,
+  readEstimates,
   readRuns,
   upsertEstimate,
   writeCursor,
@@ -48,6 +56,8 @@ export const MAX_CONSECUTIVE_ERRORS = 3;
 export const MAX_ERROR_RATE = 0.2;
 export const ERROR_RATE_MIN_CELLS = 5;
 export const DEFAULT_TRANSIENT_RETRIES = 2;
+/** `npm run collect` walks the 0.25° quarter sweep unless `--step 0.5` is passed. */
+export const DEFAULT_GRID_STEP: GridStep = 0.25;
 
 export const STOP_REASONS = {
   budget: "budget",
@@ -92,6 +102,7 @@ export type CollectorResult = {
   stopped: boolean;
   stopReason: StopReason;
   errors: RunError[];
+  step: GridStep;
 };
 
 export type CollectorOptions = {
@@ -103,6 +114,11 @@ export type CollectorOptions = {
   bedrooms?: number;
   currency?: string;
   maxTransientRetries?: number;
+  /**
+   * `0.25` (default) splits each 0.5° land cell into four quarters.
+   * `0.5` resumes the coarse sweep and leaves those cell files unchanged.
+   */
+  step?: GridStep;
   /** Injected by the check script. The CLI uses the real European grid. */
   cells?: EuropeCell[];
   candidateCells?: number;
@@ -215,21 +231,25 @@ export async function runCollector(options: CollectorOptions = {}): Promise<Coll
   }
   if (!/^[A-Z]{3}$/.test(currency)) throw new Error("currency must be a 3-letter ISO code");
 
+  const step = assertStep(options.step ?? DEFAULT_GRID_STEP);
   const grid = options.cells
     ? {
         cells: options.cells,
         candidates: options.candidateCells ?? options.cells.length,
+        oceanCellsSkipped:
+          (options.candidateCells ?? options.cells.length) - options.cells.length,
         coverage: options.coverage ?? {
           derivable: new Map<string, DerivedGross>(),
           coveredEmpty: new Set<string>(),
           stamp: "injected",
         },
+        step,
       }
-    : prepareEurope(currency, roomTypeCategory);
+    : prepareEurope(currency, roomTypeCategory, bedrooms, step);
 
   const cells = grid.cells;
-  const sweepId = sweepIdFor(roomTypeCategory, bedrooms, currency, grid.coverage.stamp);
-  const cursor = readCursor();
+  const sweepId = sweepIdFor(step, roomTypeCategory, bedrooms, currency, grid.coverage.stamp);
+  const cursor = readCursorForSweep(sweepId);
   const resume =
     cursor !== null &&
     cursor.sweepId === sweepId &&
@@ -267,7 +287,7 @@ export async function runCollector(options: CollectorOptions = {}): Promise<Coll
 
   persist(null);
   log(
-    `European land cells: ${cells.length} (oceans skipped: ${grid.candidates - cells.length} of ${grid.candidates}). Resuming at ${index}. Airbnb budget ${budget} of ${requestedBudget} (${remainingToday} left on ${today} Europe/Paris, cap ${DAILY_REQUEST_CAP}).`,
+    `Sweep ${sweepId}. ${step}° cells: ${cells.length} (oceans skipped on the 0.5° mask: ${grid.oceanCellsSkipped} of ${grid.candidates}). Resuming at ${index}. Airbnb budget ${budget} of ${requestedBudget} (${remainingToday} left on ${today} Europe/Paris, cap ${DAILY_REQUEST_CAP}).`,
   );
 
   const finish = (reason: StopReason): CollectorResult => {
@@ -288,7 +308,7 @@ export async function runCollector(options: CollectorOptions = {}): Promise<Coll
     return {
       totalLandCells: cells.length,
       candidateCells: grid.candidates,
-      oceanCellsSkipped: grid.candidates - cells.length,
+      oceanCellsSkipped: grid.oceanCellsSkipped,
       insideAirbnbCells: cells.filter((cell) => cell.priority === 0 || cell.priority === 1).length,
       populatedCells: cells.filter((cell) => cell.priority <= 2).length,
       startedAtIndex,
@@ -299,6 +319,7 @@ export async function runCollector(options: CollectorOptions = {}): Promise<Coll
       stopped,
       stopReason: resolved,
       errors: [...errors.values()],
+      step,
     };
   };
 
@@ -523,24 +544,75 @@ function noteError(errors: Map<string, RunError>, status: number | null, message
   else errors.set(key, { status, message, count: 1 });
 }
 
-function prepareEurope(currency: string, roomTypeCategory: StoredRoomTypeCategory): {
+/** 0.5° cells that already stored a non-empty gross figure for this query. */
+export function coarseSupplyParentIds(
+  roomTypeCategory: StoredRoomTypeCategory,
+  bedrooms: number,
+  currency: string,
+): Set<string> {
+  const wanted = currency.toUpperCase();
+  const ids = new Set<string>();
+  for (const estimate of readEstimates()) {
+    if (estimate.roomTypeCategory !== roomTypeCategory || estimate.bedrooms !== bedrooms) continue;
+    if (estimate.currency !== wanted) continue;
+    if (!isCoarseCenter(estimate.latitude, estimate.longitude)) continue;
+    ids.add(estimate.cellId);
+  }
+  return ids;
+}
+
+function prepareEurope(
+  currency: string,
+  roomTypeCategory: StoredRoomTypeCategory,
+  bedrooms: number,
+  step: GridStep,
+): {
   cells: EuropeCell[];
   candidates: number;
+  oceanCellsSkipped: number;
   coverage: LocalCoverage;
+  step: GridStep;
 } {
   const land = buildLandGrid();
-  const ordered = buildOrderedGrid(land.cells, currency, roomTypeCategory);
-  return { cells: ordered.cells, candidates: land.candidates, coverage: ordered.coverage };
+  const oceanCellsSkipped = land.candidates - land.cells.length;
+  if (step === 0.5) {
+    const ordered = buildOrderedGrid(land.cells, currency, roomTypeCategory);
+    return {
+      cells: ordered.cells,
+      candidates: land.candidates,
+      oceanCellsSkipped,
+      coverage: ordered.coverage,
+      step,
+    };
+  }
+  const quarters = buildQuarterCells(land.cells);
+  const ordered = buildOrderedGrid(quarters, currency, roomTypeCategory, {
+    resolveCellId: (latitude, longitude) => quarterCellFor(latitude, longitude).cellId,
+    supplyParentIds: coarseSupplyParentIds(roomTypeCategory, bedrooms, currency),
+  });
+  return {
+    cells: ordered.cells,
+    candidates: land.candidates,
+    oceanCellsSkipped,
+    coverage: ordered.coverage,
+    step,
+  };
 }
 
 function sweepIdFor(
+  step: GridStep,
   roomTypeCategory: StoredRoomTypeCategory,
   bedrooms: number,
   currency: string,
   stamp: string,
 ): string {
-  const id = `europe-v1-${GRID_STEP}-${roomTypeCategory}-${bedrooms}-${currency}-${stamp}`;
+  const id = `europe-v1-${step}-${roomTypeCategory}-${bedrooms}-${currency}-${stamp}`;
   return id.length <= 180 ? id : `${id.slice(0, 140)}-${stamp.length}`;
+}
+
+function assertStep(step: number): GridStep {
+  if (step === 0.25 || step === 0.5) return step;
+  throw new Error("step must be 0.25 or 0.5");
 }
 
 function assertNonNegative(value: number, label: string): number {

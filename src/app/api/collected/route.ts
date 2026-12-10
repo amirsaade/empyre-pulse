@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 
 import type { CollectedResponse, MapEstimate } from "@/lib/collected-view";
-import { GRID_STEP } from "@/lib/europe-grid";
+import { cellSpanDegrees, stepFromSweepId } from "@/lib/europe-grid";
 import {
   readCursor,
   readEstimates,
@@ -41,21 +41,24 @@ export function GET(request: Request) {
     (estimate) => estimate.currency === currency && estimate.roomTypeCategory === roomType,
   );
 
-  const cells: MapEstimate[] = matched.map((estimate) => ({
-    cellId: estimate.cellId,
-    latitude: estimate.latitude,
-    longitude: estimate.longitude,
-    cellHeight: GRID_STEP,
-    cellWidth: GRID_STEP,
-    monthly: estimate.monthly,
-    nightly: estimate.nightly,
-    nights: estimate.nights,
-    currency: estimate.currency,
-    roomTypeCategory: estimate.roomTypeCategory,
-    bedrooms: estimate.bedrooms,
-    source: estimate.source,
-    fetchedAt: estimate.fetchedAt,
-  }));
+  const cells: MapEstimate[] = matched.map((estimate) => {
+    const span = cellSpanDegrees(estimate.latitude, estimate.longitude);
+    return {
+      cellId: estimate.cellId,
+      latitude: estimate.latitude,
+      longitude: estimate.longitude,
+      cellHeight: span,
+      cellWidth: span,
+      monthly: estimate.monthly,
+      nightly: estimate.nightly,
+      nights: estimate.nights,
+      currency: estimate.currency,
+      roomTypeCategory: estimate.roomTypeCategory,
+      bedrooms: estimate.bedrooms,
+      source: estimate.source,
+      fetchedAt: estimate.fetchedAt,
+    };
+  });
 
   const counts = new Map<EstimateSource, number>();
   for (const cell of cells) counts.set(cell.source, (counts.get(cell.source) ?? 0) + 1);
@@ -76,7 +79,7 @@ export function GET(request: Request) {
     revenueBasis: "gross",
     currency,
     roomType,
-    cellDegrees: GRID_STEP,
+    cellDegrees: (cursor && stepFromSweepId(cursor.sweepId)) || 0.5,
     cells,
     currencies: currencies.length > 0 ? currencies : [{ currency, count: 0 }],
     counts: [...counts.entries()].map(([source, count]) => ({ source, count })),

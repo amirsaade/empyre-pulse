@@ -60,13 +60,31 @@ export function localDecision(
   return { kind: "remote" };
 }
 
+export type GridOrderOptions = {
+  /**
+   * Maps a listing to the cell id used by `landCells`.
+   * The 0.5° sweep snaps to the half-degree center. The 0.25° sweep uses the quarter.
+   */
+  resolveCellId?: (latitude: number, longitude: number) => string;
+  /**
+   * When set, quarters whose 0.5° parent already has a stored non-empty result
+   * are ordered after Inside Airbnb coverage and before the remaining land.
+   * Omit it for the 0.5° sweep so that sweep's priorities stay 0–3.
+   */
+  supplyParentIds?: ReadonlySet<string>;
+};
+
 export function buildOrderedGrid(
   landCells: readonly EuropeCell[],
   currency: string,
   roomTypeCategory: StoredRoomTypeCategory,
+  options: GridOrderOptions = {},
 ): { cells: EuropeCell[]; coverage: LocalCoverage } {
   const wanted = currency.toUpperCase();
   const european = new Set(marketCities().map((city) => city.slug));
+  const resolveListingCellId =
+    options.resolveCellId ??
+    ((latitude: number, longitude: number) => formatCellId(snapToGrid(latitude), snapToGrid(longitude)));
   const derivable = new Map<string, DerivedGross>();
   const bboxes: Bbox[] = [];
   const stampParts: string[] = [];
@@ -76,7 +94,7 @@ export function buildOrderedGrid(
     const dataset = readLocalDataset(market);
     if (!dataset) continue;
     stampParts.push(`${market.slug}@${market.scrapedAt}`);
-    const derived = deriveMarket(dataset, roomTypeCategory);
+    const derived = deriveMarket(dataset, roomTypeCategory, resolveListingCellId);
     if (derived.bbox) bboxes.push(derived.bbox);
     for (const [cellId, value] of derived.gross) {
       const existing = derivable.get(cellId);
@@ -95,13 +113,19 @@ export function buildOrderedGrid(
     coveredEmpty,
     stamp: stampParts.length > 0 ? stampParts.sort().join("+") : "none",
   };
+  const detailOrder = options.supplyParentIds !== undefined;
 
   const cells = landCells.map((cell) => {
     const derived = derivable.get(cell.cellId);
     if (derived) return { ...cell, priority: 0, listingCount: derived.samples };
     if (coveredEmpty.has(cell.cellId)) return { ...cell, priority: 1, listingCount: 0 };
-    if (cell.cityDistanceKm <= POPULATED_RADIUS_KM) return { ...cell, priority: 2 };
-    return { ...cell, priority: 3 };
+    if (cell.parentCellId && options.supplyParentIds?.has(cell.parentCellId)) {
+      return { ...cell, priority: 2 };
+    }
+    if (cell.cityDistanceKm <= POPULATED_RADIUS_KM) {
+      return { ...cell, priority: detailOrder ? 3 : 2 };
+    }
+    return { ...cell, priority: detailOrder ? 4 : 3 };
   });
 
   return { cells: orderCells(cells), coverage };
@@ -138,6 +162,7 @@ function readLocalDataset(market: Market): MarketDataset | null {
 function deriveMarket(
   dataset: MarketDataset,
   roomTypeCategory: StoredRoomTypeCategory,
+  resolveCellId: (latitude: number, longitude: number) => string,
 ): { gross: Map<string, DerivedGross>; bbox: Bbox | null } {
   const roomIdx = ROOM_TYPES.indexOf(ROOM_LABEL[roomTypeCategory]);
   const buckets = new Map<string, { prices: number[]; nights: number[]; monthly: number[] }>();
@@ -156,7 +181,7 @@ function deriveMarket(
     maxLng = Math.max(maxLng, lng);
     if (dataset.roomType[i] !== roomIdx) continue;
 
-    const cellId = formatCellId(snapToGrid(lat), snapToGrid(lng));
+    const cellId = resolveCellId(lat, lng);
     const annualNights = estimateNightsBooked(
       dataset.reviewsLtm[i] ?? 0,
       dataset.minNights[i] ?? 1,

@@ -7,7 +7,9 @@
  *
  * - `data/collected/cells/<cell>__<query>__<hash>.json` — one record per cell
  *   and query. Upsert rewrites only that file.
- * - `data/collected/cursor.json` — grid resumption cursor, or `null` when idle.
+ * - `data/collected/cursor.json` — the sweep `npm run collect` is writing, or `null` when idle.
+ * - `data/collected/cursors.json` — every sweep cursor, keyed by sweep id, so a new
+ *   sweep does not erase a finished one.
  * - `data/collected/runs.jsonl` — append-only run log, one JSON object per line.
  *
  * `monthly`, `nightly`, and `nights` are gross booking figures, never net.
@@ -149,6 +151,7 @@ export type RunLogSummary = {
 let collectedDir = path.join(process.cwd(), "data", "collected");
 let cellsDir = path.join(collectedDir, "cells");
 let cursorPath = path.join(collectedDir, "cursor.json");
+let cursorsPath = path.join(collectedDir, "cursors.json");
 let runsPath = path.join(collectedDir, "runs.jsonl");
 
 /** Point the store at another directory. The collector check script uses a temp dir. */
@@ -156,6 +159,7 @@ export function setCollectedRoot(dir: string): void {
   collectedDir = dir;
   cellsDir = path.join(dir, "cells");
   cursorPath = path.join(dir, "cursor.json");
+  cursorsPath = path.join(dir, "cursors.json");
   runsPath = path.join(dir, "runs.jsonl");
 }
 
@@ -502,6 +506,28 @@ function parseCursor(value: unknown): GridCursor {
   return cursor;
 }
 
+function readCursorBook(): Record<string, GridCursor> {
+  const parsed = readJson(cursorsPath);
+  if (parsed === undefined || parsed === null) return {};
+  if (!isRecord(parsed)) fail("cursors must be an object keyed by sweep id");
+  const book: Record<string, GridCursor> = {};
+  for (const [key, value] of Object.entries(parsed)) {
+    const cursor = parseCursor(value);
+    if (cursor.sweepId !== key) fail("cursors key must match sweepId");
+    book[key] = cursor;
+  }
+  return book;
+}
+
+function writeCursorBook(book: Record<string, GridCursor>): void {
+  const ordered = Object.fromEntries(
+    Object.keys(book)
+      .sort()
+      .map((key) => [key, book[key]]),
+  );
+  writeAtomic(cursorsPath, `${JSON.stringify(ordered, null, 2)}\n`);
+}
+
 /** The active sweep cursor, or null when no sweep is in progress. */
 export function readCursor(): GridCursor | null {
   const parsed = readJson(cursorPath);
@@ -509,9 +535,38 @@ export function readCursor(): GridCursor | null {
   return parseCursor(parsed);
 }
 
-/** Replace the cursor. `updatedAt` is set to the time of this write. */
+/**
+ * Cursor for one sweep. The active file wins when it matches. Otherwise the
+ * archived copy in `cursors.json` is used, which is how the finished 0.5°
+ * sweep stays complete while `cursor.json` tracks the 0.25° sweep.
+ */
+export function readCursorForSweep(sweepId: string): GridCursor | null {
+  const active = readCursor();
+  if (active?.sweepId === sweepId) return active;
+  return readCursorBook()[sweepId] ?? null;
+}
+
+/** Active cursor plus every archived sweep. The active file wins on a shared id. */
+export function readSweepCursors(): GridCursor[] {
+  const book = readCursorBook();
+  const active = readCursor();
+  if (active) book[active.sweepId] = active;
+  return Object.values(book).sort((a, b) => a.sweepId.localeCompare(b.sweepId));
+}
+
+/**
+ * Replace the active cursor and keep a copy under its sweep id.
+ * A different sweep already in `cursor.json` is archived first, so writing
+ * the 0.25° sweep does not drop the finished 0.5° cursor.
+ * `updatedAt` is set to the time of this write.
+ */
 export function writeCursor(input: GridCursorInput): GridCursor {
   const cursor = parseCursor({ ...input, updatedAt: new Date().toISOString() });
+  const active = readCursor();
+  const book = readCursorBook();
+  if (active && active.sweepId !== cursor.sweepId) book[active.sweepId] = active;
+  book[cursor.sweepId] = cursor;
+  writeCursorBook(book);
   writeAtomic(cursorPath, `${JSON.stringify(cursor, null, 2)}\n`);
   return cursor;
 }

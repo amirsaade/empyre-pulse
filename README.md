@@ -89,7 +89,7 @@ offline; the other 119 download on first use and cache to `.cache/`.
 | `npm run lint` | ESLint |
 | `npm run build:catalog` | Refresh `src/data/markets.json` from Inside Airbnb |
 | `npm run snapshot -- <slug>` | Pre-bake a market for offline use |
-| `npm run collect` | Collect gross estimates onto the European grid |
+| `npm run collect` | Resume the 0.25° European quarter sweep |
 | `npm run check:collector` | Check throttle, stop, and resume without calling Airbnb |
 
 Inside Airbnb re-scrapes each city roughly quarterly, which changes the download
@@ -97,10 +97,12 @@ URLs. Re-run `npm run build:catalog` to pick up new scrapes.
 
 ## Collected estimates
 
-`npm run collect` walks a 0.5° grid of Europe and stores every gross figure it
-keeps. The live scan does not write this store. The grid has 4248 land cells
-(9675 candidates; oceans are skipped). Land comes from a bundled Natural Earth
-1:110m country mask in `src/data/europe-land.json`, not from a keyed service.
+`npm run collect` resumes a 0.25° quarter sweep of Europe and stores every gross
+figure it keeps. The live scan does not write this store. The land mask is
+4248 cells of 0.5° (9675 candidates; oceans are skipped), and each of those
+squares is collected as four 0.25° quarters (16992). Land comes from a bundled
+Natural Earth 1:110m country mask in `src/data/europe-land.json`, not from a
+keyed service. The finished 0.5° sweep and its cell files stay in place.
 
 The store is JSON committed in the repo, rather than SQLite. A SQLite file is a
 binary blob: a collector cannot review it, and two runs cannot merge it. Text
@@ -110,7 +112,8 @@ append-only JSON Lines, one run per line.
 
 ```
 data/collected/cells/<cell>__<source>__<room>__<bedrooms>__<currency>__<hash>.json
-data/collected/cursor.json     grid resumption cursor, or null when idle
+data/collected/cursor.json     active sweep cursor, or null when idle
+data/collected/cursors.json    other sweep cursors, keyed by sweep id
 data/collected/runs.jsonl      append-only run log
 ```
 
@@ -126,6 +129,8 @@ File names, the hash, and which run-log keys the reader keeps are in
   the freshness window (default 30 days), so a collector can skip it.
 - `readCursor` / `writeCursor` / `clearCursor` persist the active grid sweep
   (`sweepId`, next index, last cell id, total, the query, and `stopReason`).
+  `readCursorForSweep` reads that sweep from the active file or from
+  `cursors.json`.
 - `appendRun` / `readRuns` / `summarizeRuns` append and read the run log.
 
 Each cell record holds `cellId`, `latitude`, `longitude`, gross `monthly`,
@@ -149,13 +154,28 @@ log. It is read-only.
 ### Collector
 
 ```bash
-npm run collect -- --budget 150 --delay-ms 25000 --jitter-ms 5000 --fresh-days 30 --room ENTIRE_HOME --bedrooms 2 --currency EUR
+npm run collect -- --step 0.25 --budget 150 --delay-ms 25000 --jitter-ms 5000 --fresh-days 30 --room ENTIRE_HOME --bedrooms 2 --currency EUR
 ```
 
-Cells are ordered populated-first: local Inside Airbnb listings, then other
-cells inside that market's bounds, then land within 80 km of a European market
-in `src/data/markets.json`, then the remaining land. Oceans are not visited.
-The cursor in `data/collected/cursor.json` resumes the same sweep.
+`npm run collect` with no `--step` is that same command: it resumes the 0.25°
+sweep. `--step 0.5` selects the finished coarse sweep instead. The two sweeps
+have different ids (`europe-v1-0.25-...` and `europe-v1-0.5-...`). `cursor.json`
+is the sweep this command is writing. `cursors.json` keeps the other sweep, so
+the finished 0.5° cursor stays at 4248/4248 complete.
+
+The 0.25° sweep splits every 0.5° land cell into four quarter cells (16992).
+Quarter ids use three decimals (`48.875,2.375`). Existing 0.5° ids stay one
+decimal, and those files are not rewritten. Order:
+
+1. A quarter with a local Inside Airbnb sample of at least 3 listings.
+2. A quarter inside a local market's bounds with no usable sample.
+3. Quarters whose 0.5° parent already stored a non-empty result for this query.
+4. Other land within 80 km of a European market in `src/data/markets.json`.
+5. The remaining quarters.
+
+The coarse sweep keeps its own order: local Inside Airbnb listings, then other
+cells inside that market's bounds, then land within 80 km of a market, then
+the remaining land. Oceans are not visited.
 
 A cell covered by a committed snapshot or a cached Inside Airbnb file
 (`.cache/markets`, same currency) is derived with the San Francisco model and
@@ -183,7 +203,7 @@ on `main`. Other code changes do not: see below.
 
 ## World tab
 
-The third tab draws what `npm run collect` has already stored. It shows one currency at a time, coloured from the 5th to the 95th percentile of gross monthly revenue. Every zoom draws each cell as the square that was sampled, using that cell's own width and height (0.5° for the Europe collector). The live scan does not write this store.
+The third tab draws what `npm run collect` has already stored. It shows one currency at a time, coloured from the 5th to the 95th percentile of gross monthly revenue. Below zoom 6 each square is the 0.5° cell. At zoom 6 and closer, a collected 0.25° square is drawn on top of the quarter it covers, and the 0.5° parent remains where that quarter has not been collected yet. The live scan does not write this store.
 
 ## Branching
 
