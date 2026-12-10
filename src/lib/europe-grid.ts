@@ -1,5 +1,6 @@
 /**
- * Europe at 0.5°: land cells only. Oceans are not part of the sweep.
+ * Europe land grid. The sweep mask is 0.5° land cells. Oceans are not parents.
+ * `buildQuarterCells` cuts each of those squares into four 0.25° cells.
  *
  * The land mask is Natural Earth 1:110m (public domain), bundled in
  * src/data/europe-land.json. No geocoding service is called.
@@ -7,8 +8,30 @@
 
 import landJson from "@/data/europe-land.json";
 import citiesJson from "@/data/europe-market-cities.json";
+import {
+  COARSE_STEP,
+  QUARTER_OFFSET,
+  formatCellId,
+  roundDegrees,
+  snapToGrid,
+} from "./grid-coords";
 
-export const GRID_STEP = 0.5;
+export {
+  COARSE_STEP,
+  DETAIL_STEP,
+  QUARTER_OFFSET,
+  cellSpanDegrees,
+  formatCellId,
+  formatCoord,
+  isCoarseCenter,
+  parentCellIdOf,
+  quarterCellFor,
+  roundDegrees,
+  snapToGrid,
+  stepFromSweepId,
+} from "./grid-coords";
+
+export const GRID_STEP = COARSE_STEP;
 export const EUROPE_BOUNDS = {
   south: 34,
   north: 72,
@@ -30,6 +53,8 @@ export type EuropeCell = {
   priority: number;
   listingCount: number;
   cityDistanceKm: number;
+  /** 0.5° parent, set on 0.25° quarters cut from that land cell. */
+  parentCellId?: string;
 };
 
 export type MarketCity = {
@@ -55,20 +80,6 @@ const prepared = preparePolygons((landJson as { polygons: Polygon[] }).polygons)
 
 export function marketCities(): readonly MarketCity[] {
   return cities;
-}
-
-export function formatCoord(value: number): string {
-  const rounded = Math.round(value * 10) / 10;
-  return (rounded === 0 ? 0 : rounded).toFixed(1);
-}
-
-export function formatCellId(latitude: number, longitude: number): string {
-  return `${formatCoord(latitude)},${formatCoord(longitude)}`;
-}
-
-/** Nearest 0.5° grid center. */
-export function snapToGrid(value: number): number {
-  return Math.round(value * 2) / 2;
 }
 
 export function pointInLand(longitude: number, latitude: number): boolean {
@@ -141,12 +152,40 @@ export function buildLandGrid(): EuropeGrid {
   return { candidates, cells };
 }
 
+/**
+ * Four 0.25° centers inside one 0.5° land square. The parent center is the
+ * shared corner, not one of the quarters. Ocean quarters of a coastal parent
+ * stay in the sweep: every land parent contributes four cells.
+ */
+export function buildQuarterCells(parents: readonly EuropeCell[]): EuropeCell[] {
+  const quarters: EuropeCell[] = [];
+  for (const parent of parents) {
+    for (const dLat of [-QUARTER_OFFSET, QUARTER_OFFSET]) {
+      for (const dLng of [-QUARTER_OFFSET, QUARTER_OFFSET]) {
+        const latitude = roundDegrees(parent.latitude + dLat, 3);
+        const longitude = roundDegrees(parent.longitude + dLng, 3);
+        quarters.push({
+          cellId: formatCellId(latitude, longitude, 3),
+          latitude,
+          longitude,
+          priority: 3,
+          listingCount: 0,
+          cityDistanceKm: parent.cityDistanceKm,
+          parentCellId: parent.cellId,
+        });
+      }
+    }
+  }
+  return quarters;
+}
+
 export function orderCells(cells: readonly EuropeCell[]): EuropeCell[] {
   return [...cells].sort(
     (a, b) =>
       a.priority - b.priority ||
       b.listingCount - a.listingCount ||
       a.cityDistanceKm - b.cityDistanceKm ||
+      (a.parentCellId ?? "").localeCompare(b.parentCellId ?? "") ||
       a.cellId.localeCompare(b.cellId),
   );
 }

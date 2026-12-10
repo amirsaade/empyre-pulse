@@ -13,7 +13,14 @@ import {
   type Estimate,
   type EstimateQuery,
 } from "./airbnb-estimate";
-import { buildLandGrid, GRID_STEP, type EuropeCell } from "./europe-grid";
+import {
+  buildLandGrid,
+  buildQuarterCells,
+  isCoarseCenter,
+  quarterCellFor,
+  type EuropeCell,
+} from "./europe-grid";
+import type { GridStep } from "./grid-coords";
 import {
   buildOrderedGrid,
   localDecision,
@@ -25,7 +32,8 @@ import {
   DEFAULT_FRESHNESS_MS,
   emptyCellsBySource,
   lookupFreshness,
-  readCursor,
+  readCursorForSweep,
+  readEstimates,
   readRuns,
   upsertEstimate,
   writeCursor,
@@ -41,13 +49,18 @@ export const DEFAULT_DELAY_MS = 25_000;
 export const DEFAULT_JITTER_MS = 5_000;
 export const DEFAULT_BUDGET = 150;
 export const MAX_BUDGET = 200;
-/** Airbnb requests allowed across every run on one Europe/Paris calendar day. */
-export const DAILY_REQUEST_CAP = 200;
+/**
+ * Airbnb requests allowed across every run on one Europe/Paris calendar day.
+ * Eight collector runs at the default per-run budget of 150.
+ */
+export const DAILY_REQUEST_CAP = 1_200;
 export const PARIS_TIME_ZONE = "Europe/Paris";
 export const MAX_CONSECUTIVE_ERRORS = 3;
 export const MAX_ERROR_RATE = 0.2;
 export const ERROR_RATE_MIN_CELLS = 5;
 export const DEFAULT_TRANSIENT_RETRIES = 2;
+/** `npm run collect` walks the 0.25° quarter sweep unless `--step 0.5` is passed. */
+export const DEFAULT_GRID_STEP: GridStep = 0.25;
 
 export const STOP_REASONS = {
   budget: "budget",
@@ -55,6 +68,8 @@ export const STOP_REASONS = {
   complete: "complete",
   http429: "http-429",
   http403: "http-403",
+  /** A later run the same Paris day, after an earlier run stopped on 429 or 403. */
+  httpCooldown: "http-cooldown",
   consecutive: "error-spike-consecutive",
   rate: "error-spike-rate",
 } as const;
@@ -92,6 +107,7 @@ export type CollectorResult = {
   stopped: boolean;
   stopReason: StopReason;
   errors: RunError[];
+  step: GridStep;
 };
 
 export type CollectorOptions = {
@@ -103,6 +119,11 @@ export type CollectorOptions = {
   bedrooms?: number;
   currency?: string;
   maxTransientRetries?: number;
+  /**
+   * `0.25` (default) splits each 0.5° land cell into four quarters.
+   * `0.5` resumes the coarse sweep and leaves those cell files unchanged.
+   */
+  step?: GridStep;
   /** Injected by the check script. The CLI uses the real European grid. */
   cells?: EuropeCell[];
   candidateCells?: number;
@@ -141,6 +162,25 @@ export function airbnbAttemptsOnParisDay(runs: readonly RunLogEntry[], day: stri
     total += run.airbnbAttempts;
   }
   return total;
+}
+
+/**
+ * HTTP 429 or 403 already recorded for this Europe/Paris day.
+ * A later run that day must not call Airbnb.
+ */
+export function httpBlockOnParisDay(
+  runs: readonly RunLogEntry[],
+  day: string,
+): typeof STOP_REASONS.http429 | typeof STOP_REASONS.http403 | null {
+  for (const run of runs) {
+    const parsed = new Date(run.date);
+    if (Number.isNaN(parsed.getTime())) continue;
+    if (parisCalendarDay(parsed) !== day) continue;
+    if (run.stopReason === STOP_REASONS.http429 || run.stopReason === STOP_REASONS.http403) {
+      return run.stopReason;
+    }
+  }
+  return null;
 }
 
 /** Gap before an Airbnb request. Jitter is added to the base delay, then floored at 5s. */
@@ -202,7 +242,9 @@ export async function runCollector(options: CollectorOptions = {}): Promise<Coll
   const fetchCell = options.fetchCell ?? defaultFetchCell;
   const log = options.log ?? (() => {});
   const today = parisCalendarDay(now());
-  const usedToday = airbnbAttemptsOnParisDay(readRuns(), today);
+  const runsToday = readRuns();
+  const usedToday = airbnbAttemptsOnParisDay(runsToday, today);
+  const priorHttpBlock = httpBlockOnParisDay(runsToday, today);
   const remainingToday = Math.max(0, DAILY_REQUEST_CAP - usedToday);
   const budget = Math.min(requestedBudget, remainingToday);
   const limitedByDay = budget < requestedBudget;
@@ -215,21 +257,25 @@ export async function runCollector(options: CollectorOptions = {}): Promise<Coll
   }
   if (!/^[A-Z]{3}$/.test(currency)) throw new Error("currency must be a 3-letter ISO code");
 
+  const step = assertStep(options.step ?? DEFAULT_GRID_STEP);
   const grid = options.cells
     ? {
         cells: options.cells,
         candidates: options.candidateCells ?? options.cells.length,
+        oceanCellsSkipped:
+          (options.candidateCells ?? options.cells.length) - options.cells.length,
         coverage: options.coverage ?? {
           derivable: new Map<string, DerivedGross>(),
           coveredEmpty: new Set<string>(),
           stamp: "injected",
         },
+        step,
       }
-    : prepareEurope(currency, roomTypeCategory);
+    : prepareEurope(currency, roomTypeCategory, bedrooms, step);
 
   const cells = grid.cells;
-  const sweepId = sweepIdFor(roomTypeCategory, bedrooms, currency, grid.coverage.stamp);
-  const cursor = readCursor();
+  const sweepId = sweepIdFor(step, roomTypeCategory, bedrooms, currency, grid.coverage.stamp);
+  const cursor = readCursorForSweep(sweepId);
   const resume =
     cursor !== null &&
     cursor.sweepId === sweepId &&
@@ -267,7 +313,7 @@ export async function runCollector(options: CollectorOptions = {}): Promise<Coll
 
   persist(null);
   log(
-    `European land cells: ${cells.length} (oceans skipped: ${grid.candidates - cells.length} of ${grid.candidates}). Resuming at ${index}. Airbnb budget ${budget} of ${requestedBudget} (${remainingToday} left on ${today} Europe/Paris, cap ${DAILY_REQUEST_CAP}).`,
+    `Sweep ${sweepId}. ${step}° cells: ${cells.length} (oceans skipped on the 0.5° mask: ${grid.oceanCellsSkipped} of ${grid.candidates}). Resuming at ${index}. Airbnb budget ${budget} of ${requestedBudget} (${remainingToday} left on ${today} Europe/Paris, cap ${DAILY_REQUEST_CAP}).`,
   );
 
   const finish = (reason: StopReason): CollectorResult => {
@@ -288,7 +334,7 @@ export async function runCollector(options: CollectorOptions = {}): Promise<Coll
     return {
       totalLandCells: cells.length,
       candidateCells: grid.candidates,
-      oceanCellsSkipped: grid.candidates - cells.length,
+      oceanCellsSkipped: grid.oceanCellsSkipped,
       insideAirbnbCells: cells.filter((cell) => cell.priority === 0 || cell.priority === 1).length,
       populatedCells: cells.filter((cell) => cell.priority <= 2).length,
       startedAtIndex,
@@ -299,8 +345,16 @@ export async function runCollector(options: CollectorOptions = {}): Promise<Coll
       stopped,
       stopReason: resolved,
       errors: [...errors.values()],
+      step,
     };
   };
+
+  if (priorHttpBlock) {
+    log(
+      `Europe/Paris ${today} already stopped on ${priorHttpBlock}. This run makes no Airbnb requests.`,
+    );
+    return finish(STOP_REASONS.httpCooldown);
+  }
 
   while (index < cells.length) {
     const cell = cells[index];
@@ -523,24 +577,75 @@ function noteError(errors: Map<string, RunError>, status: number | null, message
   else errors.set(key, { status, message, count: 1 });
 }
 
-function prepareEurope(currency: string, roomTypeCategory: StoredRoomTypeCategory): {
+/** 0.5° cells that already stored a non-empty gross figure for this query. */
+export function coarseSupplyParentIds(
+  roomTypeCategory: StoredRoomTypeCategory,
+  bedrooms: number,
+  currency: string,
+): Set<string> {
+  const wanted = currency.toUpperCase();
+  const ids = new Set<string>();
+  for (const estimate of readEstimates()) {
+    if (estimate.roomTypeCategory !== roomTypeCategory || estimate.bedrooms !== bedrooms) continue;
+    if (estimate.currency !== wanted) continue;
+    if (!isCoarseCenter(estimate.latitude, estimate.longitude)) continue;
+    ids.add(estimate.cellId);
+  }
+  return ids;
+}
+
+function prepareEurope(
+  currency: string,
+  roomTypeCategory: StoredRoomTypeCategory,
+  bedrooms: number,
+  step: GridStep,
+): {
   cells: EuropeCell[];
   candidates: number;
+  oceanCellsSkipped: number;
   coverage: LocalCoverage;
+  step: GridStep;
 } {
   const land = buildLandGrid();
-  const ordered = buildOrderedGrid(land.cells, currency, roomTypeCategory);
-  return { cells: ordered.cells, candidates: land.candidates, coverage: ordered.coverage };
+  const oceanCellsSkipped = land.candidates - land.cells.length;
+  if (step === 0.5) {
+    const ordered = buildOrderedGrid(land.cells, currency, roomTypeCategory);
+    return {
+      cells: ordered.cells,
+      candidates: land.candidates,
+      oceanCellsSkipped,
+      coverage: ordered.coverage,
+      step,
+    };
+  }
+  const quarters = buildQuarterCells(land.cells);
+  const ordered = buildOrderedGrid(quarters, currency, roomTypeCategory, {
+    resolveCellId: (latitude, longitude) => quarterCellFor(latitude, longitude).cellId,
+    supplyParentIds: coarseSupplyParentIds(roomTypeCategory, bedrooms, currency),
+  });
+  return {
+    cells: ordered.cells,
+    candidates: land.candidates,
+    oceanCellsSkipped,
+    coverage: ordered.coverage,
+    step,
+  };
 }
 
 function sweepIdFor(
+  step: GridStep,
   roomTypeCategory: StoredRoomTypeCategory,
   bedrooms: number,
   currency: string,
   stamp: string,
 ): string {
-  const id = `europe-v1-${GRID_STEP}-${roomTypeCategory}-${bedrooms}-${currency}-${stamp}`;
+  const id = `europe-v1-${step}-${roomTypeCategory}-${bedrooms}-${currency}-${stamp}`;
   return id.length <= 180 ? id : `${id.slice(0, 140)}-${stamp.length}`;
+}
+
+function assertStep(step: number): GridStep {
+  if (step === 0.25 || step === 0.5) return step;
+  throw new Error("step must be 0.25 or 0.5");
 }
 
 function assertNonNegative(value: number, label: string): number {

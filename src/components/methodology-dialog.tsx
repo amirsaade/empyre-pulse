@@ -95,14 +95,16 @@ export function MethodologyDialog() {
                 The World tab draws gross estimates already stored as JSON in this repo, one
                 currency at a time. Nothing is converted, and nothing is profit. Inside Airbnb
                 cells are the San Francisco model&apos;s annual gross divided down to a month for a
-                0.5° cell. Airbnb cells are that endpoint&apos;s own monthly gross. Every zoom draws
-                that sampled square, sized from the cell&apos;s own width and height, so the map
-                stays a continuous grid. Colour runs from the 5th to the 95th percentile.
+                0.5° cell. Airbnb cells are that endpoint&apos;s own monthly gross. Zoomed out, the
+                map draws those 0.5° squares. At zoom 6 and closer it draws a collected 0.25°
+                square over the quarter it covers, and leaves the 0.5° square where that quarter
+                has not been collected yet. Colour runs from the 5th to the 95th percentile.
               </p>
               <p className="text-muted-foreground">
                 The collector prefers Inside Airbnb wherever a committed snapshot covers the cell,
                 and only then calls Airbnb. Those calls go out one at a time, about 25 seconds
                 apart and never under five, and the run stops outright on an HTTP 429 or 403.
+                After that, later runs the same Paris day do not call Airbnb.
               </p>
             </section>
 
