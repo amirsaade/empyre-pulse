@@ -1,12 +1,12 @@
 {
   "sweepId": "europe-v1-0.5-ENTIRE_HOME-2-EUR-paris-ile-de-france@2026-06-16",
-  "nextIndex": 4199,
-  "lastCellId": "69.0,37.0",
+  "nextIndex": 4248,
+  "lastCellId": "66.0,-24.0",
   "total": 4248,
   "roomTypeCategory": "ENTIRE_HOME",
   "bedrooms": 2,
   "currency": "EUR",
   "source": "airbnb-host-estimate",
-  "stopReason": "budget",
-  "updatedAt": "2026-12-09T09:26:43.931Z"
+  "stopReason": "complete",
+  "updatedAt": "2026-12-10T08:16:55.970Z"
 }
