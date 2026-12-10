@@ -49,6 +49,8 @@ function stopLabel(reason: string | null): string {
       return "Stopped on HTTP 429";
     case "http-403":
       return "Stopped on HTTP 403";
+    case "http-cooldown":
+      return "Paused for the rest of the Paris day after an earlier HTTP 429 or 403";
     case "error-spike-consecutive":
     case "error-spike-rate":
       return "Stopped after repeated errors";

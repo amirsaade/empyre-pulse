@@ -20,6 +20,7 @@ import {
   assertBudget,
   backoffMs,
   coarseSupplyParentIds,
+  httpBlockOnParisDay,
   parisCalendarDay,
   requestGapMs,
   runCollector,
@@ -125,7 +126,8 @@ check(budgetThrew, "budget above 200 is rejected");
 check(assertBudget(MAX_BUDGET) === 200, "budget of 200 is allowed");
 check(DEFAULT_BUDGET === 150, "default per-run budget is 150");
 check(DEFAULT_GRID_STEP === 0.25, "npm run collect defaults to the 0.25° sweep");
-check(DAILY_REQUEST_CAP === 200, "Paris-day cap is 200");
+check(DAILY_REQUEST_CAP === 1_200, "Paris-day cap is 1200");
+check(DAILY_REQUEST_CAP === 8 * DEFAULT_BUDGET, "Paris-day cap is 8 runs at the default budget");
 check(parisCalendarDay(new Date("2026-11-03T12:00:00.000Z")) === "2026-11-03", "noon UTC is 3 Nov in Paris");
 check(parisCalendarDay(new Date("2026-11-03T23:30:00.000Z")) === "2026-11-04", "23:30 UTC is already 4 Nov in Paris");
 check(spikeReason(3, 3, 3) === STOP_REASONS.consecutive, "3 consecutive errors stop the run");
@@ -458,7 +460,7 @@ function seedAttempts(dir: string, date: string, airbnbAttempts: number): void {
 
 {
   const dir = tempDir();
-  seedAttempts(dir, "2026-11-03T08:00:00.000Z", 150);
+  seedAttempts(dir, "2026-11-03T08:00:00.000Z", DAILY_REQUEST_CAP - 50);
   const { result, harness: state } = await harness(
     dir,
     [{ kind: "estimate", estimate: estimate() }],
@@ -470,7 +472,10 @@ function seedAttempts(dir: string, date: string, airbnbAttempts: number): void {
   );
   check(state.calls.length === 50, "a later run only uses what the Paris day has left");
   check(result.stopReason === STOP_REASONS.dailyCap && result.stopped, "hitting the remainder stops as daily-cap");
-  check(readRuns().reduce((sum, run) => sum + run.airbnbAttempts, 0) === 200, "the two runs together stay at 200");
+  check(
+    readRuns().reduce((sum, run) => sum + run.airbnbAttempts, 0) === DAILY_REQUEST_CAP,
+    "the two runs together stay at the Paris-day cap",
+  );
 }
 
 {
@@ -509,6 +514,86 @@ function seedAttempts(dir: string, date: string, airbnbAttempts: number): void {
   check(state.calls.length === 0, "a full day still does not call Airbnb");
   check(result.cellsBySource["inside-airbnb"] === 1, "Inside Airbnb cells are still stored when the day is full");
   check(result.stopReason === STOP_REASONS.dailyCap, "the run stops when the next cell would call Airbnb");
+}
+
+function seedStop(dir: string, date: string, stopReason: string, airbnbAttempts = 1): void {
+  setCollectedRoot(dir);
+  appendRun({
+    date,
+    cellsCollected: 0,
+    cellsBySource: emptyCellsBySource(),
+    airbnbAttempts,
+    errors: [],
+    stopped: true,
+    stopReason,
+    prsOpened: [],
+  });
+}
+
+for (const status of [STOP_REASONS.http429, STOP_REASONS.http403] as const) {
+  const dir = tempDir();
+  seedStop(dir, "2026-11-03T12:00:00.000Z", status, 1);
+  const { result, harness: state } = await harness(dir, [{ kind: "estimate", estimate: estimate() }], {
+    budget: 5,
+    now: () => new Date("2026-11-03T18:00:00.000Z"),
+  });
+  check(state.calls.length === 0 && state.sleeps.length === 0, `${status} earlier today sends no Airbnb request`);
+  check(
+    result.stopReason === STOP_REASONS.httpCooldown && result.airbnbAttempts === 0 && result.stopped,
+    `${status} cooldown records ${STOP_REASONS.httpCooldown}`,
+  );
+  check(
+    readCursor()?.stopReason === STOP_REASONS.httpCooldown && readCursor()?.nextIndex === 0,
+    `${status} cooldown is stored on the cursor`,
+  );
+  const logged = readRuns().at(-1);
+  check(
+    logged?.stopReason === STOP_REASONS.httpCooldown && logged.airbnbAttempts === 0 && logged.stopped,
+    `${status} cooldown is appended to the run log`,
+  );
+  check(readRuns()[0]?.stopReason === status, `${status} earlier line is left unchanged`);
+}
+
+{
+  const dir = tempDir();
+  seedStop(dir, "2026-11-03T21:00:00.000Z", STOP_REASONS.http429, 1);
+  const { result, harness: state } = await harness(dir, [{ kind: "estimate", estimate: estimate() }], {
+    budget: 1,
+    now: () => new Date("2026-11-03T22:30:00.000Z"),
+  });
+  check(
+    state.calls.length === 0 && result.stopReason === STOP_REASONS.httpCooldown,
+    "22:30 UTC is still the Paris day of an earlier 429",
+  );
+}
+
+{
+  const dir = tempDir();
+  seedStop(dir, "2026-11-03T12:00:00.000Z", STOP_REASONS.http403, 1);
+  const { result, harness: state } = await harness(dir, [{ kind: "estimate", estimate: estimate() }], {
+    budget: 1,
+    now: () => new Date("2026-11-03T23:30:00.000Z"),
+  });
+  check(
+    state.calls.length === 1 && result.stopReason === STOP_REASONS.budget,
+    "the next Paris day does not keep the 429/403 cooldown",
+  );
+}
+
+{
+  const runs = [
+    {
+      date: "2026-11-03T12:00:00.000Z",
+      cellsCollected: 0,
+      cellsBySource: emptyCellsBySource(),
+      airbnbAttempts: 1,
+      errors: [],
+      stopped: true,
+      stopReason: "budget",
+      prsOpened: [],
+    },
+  ];
+  check(httpBlockOnParisDay(runs, "2026-11-03") === null, "a budget stop does not start the HTTP cooldown");
 }
 
 {

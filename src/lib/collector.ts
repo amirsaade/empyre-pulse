@@ -49,8 +49,11 @@ export const DEFAULT_DELAY_MS = 25_000;
 export const DEFAULT_JITTER_MS = 5_000;
 export const DEFAULT_BUDGET = 150;
 export const MAX_BUDGET = 200;
-/** Airbnb requests allowed across every run on one Europe/Paris calendar day. */
-export const DAILY_REQUEST_CAP = 200;
+/**
+ * Airbnb requests allowed across every run on one Europe/Paris calendar day.
+ * Eight collector runs at the default per-run budget of 150.
+ */
+export const DAILY_REQUEST_CAP = 1_200;
 export const PARIS_TIME_ZONE = "Europe/Paris";
 export const MAX_CONSECUTIVE_ERRORS = 3;
 export const MAX_ERROR_RATE = 0.2;
@@ -65,6 +68,8 @@ export const STOP_REASONS = {
   complete: "complete",
   http429: "http-429",
   http403: "http-403",
+  /** A later run the same Paris day, after an earlier run stopped on 429 or 403. */
+  httpCooldown: "http-cooldown",
   consecutive: "error-spike-consecutive",
   rate: "error-spike-rate",
 } as const;
@@ -159,6 +164,25 @@ export function airbnbAttemptsOnParisDay(runs: readonly RunLogEntry[], day: stri
   return total;
 }
 
+/**
+ * HTTP 429 or 403 already recorded for this Europe/Paris day.
+ * A later run that day must not call Airbnb.
+ */
+export function httpBlockOnParisDay(
+  runs: readonly RunLogEntry[],
+  day: string,
+): typeof STOP_REASONS.http429 | typeof STOP_REASONS.http403 | null {
+  for (const run of runs) {
+    const parsed = new Date(run.date);
+    if (Number.isNaN(parsed.getTime())) continue;
+    if (parisCalendarDay(parsed) !== day) continue;
+    if (run.stopReason === STOP_REASONS.http429 || run.stopReason === STOP_REASONS.http403) {
+      return run.stopReason;
+    }
+  }
+  return null;
+}
+
 /** Gap before an Airbnb request. Jitter is added to the base delay, then floored at 5s. */
 export function requestGapMs(delayMs: number, jitterMs: number, random: () => number): number {
   const roll = Math.min(1, Math.max(0, random()));
@@ -218,7 +242,9 @@ export async function runCollector(options: CollectorOptions = {}): Promise<Coll
   const fetchCell = options.fetchCell ?? defaultFetchCell;
   const log = options.log ?? (() => {});
   const today = parisCalendarDay(now());
-  const usedToday = airbnbAttemptsOnParisDay(readRuns(), today);
+  const runsToday = readRuns();
+  const usedToday = airbnbAttemptsOnParisDay(runsToday, today);
+  const priorHttpBlock = httpBlockOnParisDay(runsToday, today);
   const remainingToday = Math.max(0, DAILY_REQUEST_CAP - usedToday);
   const budget = Math.min(requestedBudget, remainingToday);
   const limitedByDay = budget < requestedBudget;
@@ -322,6 +348,13 @@ export async function runCollector(options: CollectorOptions = {}): Promise<Coll
       step,
     };
   };
+
+  if (priorHttpBlock) {
+    log(
+      `Europe/Paris ${today} already stopped on ${priorHttpBlock}. This run makes no Airbnb requests.`,
+    );
+    return finish(STOP_REASONS.httpCooldown);
+  }
 
   while (index < cells.length) {
     const cell = cells[index];

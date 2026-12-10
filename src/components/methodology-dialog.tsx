@@ -104,6 +104,7 @@ export function MethodologyDialog() {
                 The collector prefers Inside Airbnb wherever a committed snapshot covers the cell,
                 and only then calls Airbnb. Those calls go out one at a time, about 25 seconds
                 apart and never under five, and the run stops outright on an HTTP 429 or 403.
+                After that, later runs the same Paris day do not call Airbnb.
               </p>
             </section>
 

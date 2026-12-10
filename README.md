@@ -189,14 +189,15 @@ Every other cell uses `GetHostEstimateData` through `src/lib/airbnb-estimate.ts`
 - One request in flight.
 - The wait is the base delay plus random jitter, and it is never under 5 seconds. The default base is 25 seconds.
 - `--budget` counts every attempt, including retries. The default is 150. Values above 200 are rejected.
-- All runs on one Europe/Paris calendar day share a cap of 200 Airbnb requests. The count comes from each run log's `airbnbAttempts` (older lines use stored Airbnb cells plus recorded errors). A second run the same day only receives what is left. Inside Airbnb cells do not spend this cap.
-- Transient HTTP failures back off exponentially. A 429 or 403 stops the run on that cell.
+- All runs on one Europe/Paris calendar day share a cap of 1200 Airbnb requests, which is 8 runs at the default budget of 150. The per-run default stays 150 and a `--budget` above 200 is still rejected. The count comes from each run log's `airbnbAttempts` (older lines use stored Airbnb cells plus recorded errors). A later run the same day only receives what is left. Inside Airbnb cells do not spend this cap.
+- Transient HTTP failures back off exponentially. A 429 or 403 stops the run on that cell. Later runs that same Paris day exit without Airbnb requests and record `http-cooldown` on the cursor and in the run log.
 - The run also stops after 3 consecutive Airbnb cell errors, or when errors exceed 20% of finished Airbnb cells once 5 cells have finished.
 - A stored cell younger than `--fresh-days` (default 30) is not fetched again.
 
 `stopReason` is `budget`, `daily-cap`, `complete`, `http-429`, `http-403`,
-`error-spike-consecutive`, or `error-spike-rate`. `npm run check:collector`
-exercises the throttle, the per-run cap, the Paris-day cap, and resume with a mocked fetch.
+`http-cooldown`, `error-spike-consecutive`, or `error-spike-rate`.
+`npm run check:collector` exercises the throttle, the per-run cap, the
+Paris-day cap, the 429/403 cooldown, and resume with a mocked fetch.
 
 Collected files under `data/collected/` may be committed directly on `dev` and
 on `main`. Other code changes do not: see below.

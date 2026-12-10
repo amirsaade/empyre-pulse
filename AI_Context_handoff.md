@@ -337,7 +337,7 @@ the archived one. `clearCursor()` writes `null` and does not delete the map.
   (`null` when the failure had no status). `count` is how many times it happened.
 - `stopped` — true when the sweep did not finish
 - `stopReason` — `budget`, `daily-cap`, `complete`, `http-429`, `http-403`,
-  `error-spike-consecutive`, or `error-spike-rate`
+  `http-cooldown`, `error-spike-consecutive`, or `error-spike-rate`
 - `prsOpened` — pull request URLs (or other ids) opened for that run's data
 
 `summarizeRuns` rolls that up to run count, cells collected, cells by source,
@@ -415,9 +415,9 @@ interactive scan only).
 - Exactly one request in flight.
 - Wait `max(5000, delayMs + random * jitterMs)` before every attempt, including the first. Defaults: delay 25s, jitter 5s.
 - `--budget` default 150. Integers only. Above 200 throws. Every attempt, including a retry, consumes one.
-- A Europe/Paris calendar day (`Europe/Paris`, DST included) caps all runs combined at 200 Airbnb attempts. The allowance left is `200 - sum(airbnbAttempts)` for log lines whose `date` falls on that Paris day. The run's budget is the minimum of `--budget` and that remainder. Exhausting the remainder stops with `daily-cap`. Inside Airbnb derivation does not spend the cap. The smoke run on 2026-11-03 has no `airbnbAttempts` field; reading it counts its 3 stored Airbnb cells.
+- A Europe/Paris calendar day (`Europe/Paris`, DST included) caps all runs combined at 1200 Airbnb attempts (8 runs at the default budget of 150). The per-run default stays 150 and the per-run hard cap stays 200. The allowance left is `1200 - sum(airbnbAttempts)` for log lines whose `date` falls on that Paris day. The run's budget is the minimum of `--budget` and that remainder. Exhausting the remainder stops with `daily-cap`. Inside Airbnb derivation does not spend the cap. The smoke run on 2026-11-03 has no `airbnbAttempts` field; reading it counts its 3 stored Airbnb cells.
 - Transient statuses 408, 425, 500, 502, 503, 504 and network errors back off to `gap * 2^(retry+1)`, up to 2 retries.
-- HTTP 429 or 403: stop immediately, leave `nextIndex` on that cell, `stopReason` `http-429` or `http-403`.
+- HTTP 429 or 403: stop immediately, leave `nextIndex` on that cell, `stopReason` `http-429` or `http-403`. If any run that Paris day already stopped for one of those reasons, a later run exits before any Airbnb request, leaves `nextIndex` where it was, and records `stopReason` `http-cooldown` on the cursor and in the run log. The next Paris day can collect again.
 - After a non-fatal cell failure, move past that cell. Stop when 3 consecutive Airbnb cells fail (`error-spike-consecutive`) or, once 5 cells have finished, when failures / finished > 0.2 (`error-spike-rate`). The 5-cell floor is what keeps a single error from always tripping the 20% rule.
 - Skip a cell whose record for the source about to be written is fresh. Default 30 days (`--fresh-days`).
 - Defaults: `ENTIRE_HOME`, 2 bedrooms, `EUR`. Airbnb accepts only `ENTIRE_HOME` and `PRIVATE_ROOM`.
@@ -587,7 +587,7 @@ Other scripts: `npm run build:catalog` (refresh `src/data/markets.json`),
 - Don't widen Airbnb scan concurrency or the 400-cell cap — it's deliberately
   polite to an undocumented endpoint. Don't run the collector with more than
   one Airbnb request in flight, and don't raise its per-run budget above 200
-  or its Europe/Paris daily cap above 200.
+  or its Europe/Paris daily cap above 1200.
 - Don't upgrade `maplibre-gl` past v5 or re-enable interleaved deck rendering
   without proving the map still draws.
 

@@ -39,8 +39,9 @@ if (process.argv.includes("--help")) {
   );
   console.log("Default --step 0.25 walks four 0.25° quarters inside each finished 0.5° land cell.");
   console.log("--step 0.5 resumes the coarse sweep. The two sweeps keep separate cursors.");
-  console.log("Budget is the number of Airbnb requests, including retries. It cannot exceed 200.");
-  console.log("A Europe/Paris calendar day also caps every run combined at 200 requests.");
+  console.log("Budget is the number of Airbnb requests, including retries. The default is 150. It cannot exceed 200.");
+  console.log("A Europe/Paris calendar day caps every run combined at 1200 requests (8 runs at the default budget).");
+  console.log("If a run that day stopped on HTTP 429 or 403, later runs that Paris day exit without Airbnb requests.");
   process.exit(0);
 }
 

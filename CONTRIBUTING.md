@@ -71,9 +71,9 @@ These are the defaults and the hard stops. One Airbnb request is in flight.
 | Default wait | 25 seconds plus up to 5 seconds of jitter, then floored at 5 seconds |
 | Default budget | 150 attempts, including retries (`--budget`) |
 | Hard budget | 200. A larger `--budget` is rejected |
-| Daily cap | 200 Airbnb attempts across every run on one Europe/Paris calendar day |
+| Daily cap | 1200 Airbnb attempts across every run on one Europe/Paris calendar day (8 runs at the default budget of 150) |
 | Transient retries | 2, with exponential backoff. Each try spends budget |
-| HTTP 429 or 403 | Stop on that cell |
+| HTTP 429 or 403 | Stop on that cell. Later runs that same Paris day exit with `http-cooldown` and make no Airbnb requests |
 | Error spike | 3 consecutive Airbnb cell errors, or more than 20% errors after 5 finished Airbnb cells |
 
 Inside Airbnb cells do not spend the budget or the daily cap. A run later the
@@ -81,7 +81,7 @@ same Paris day only receives the attempts the day has left, and stops with
 `daily-cap`.
 
 `stopReason` is one of `budget`, `daily-cap`, `complete`, `http-429`,
-`http-403`, `error-spike-consecutive`, or `error-spike-rate`.
+`http-403`, `http-cooldown`, `error-spike-consecutive`, or `error-spike-rate`.
 
 ```bash
 npm run collect -- --step 0.25 --budget 150 --delay-ms 25000 --jitter-ms 5000 --fresh-days 30 --room ENTIRE_HOME --bedrooms 2 --currency EUR
